@@ -15,7 +15,7 @@ const cents = z.number().int().min(0).max(9_999_999);
 const note = z.string().trim().max(300).optional();
 const unique = (values: string[]) => values.length === new Set(values).size;
 const entrySchema = z.union([
-  base.extend({ kind: z.literal("buy"), count: z.number().int().min(1).max(999), note }),
+  base.extend({ kind: z.literal("buy"), count: z.number().int().min(1).max(999), pool: z.enum(["tennis", "fitness"]), cents, note }),
   base.extend({
     kind: z.literal("tennis"), type: z.literal("class"),
     people: z.array(children).min(1).max(2).refine(unique), note,
@@ -24,7 +24,8 @@ const entrySchema = z.union([
     kind: z.literal("tennis"), type: z.enum(["clinic", "group", "private", "fee"]),
     people: z.array(people).max(4).refine(unique), cents, note,
   }),
-  base.extend({kind: z.literal("fitness"), cents}),
+  base.extend({kind: z.literal("fitness"), type: z.literal("class"), people: z.array(people).min(1).max(4).refine(unique), note}),
+  base.extend({kind: z.literal("fitness"), type: z.enum(["paid", "private", "fee"]), cents, note, people: z.array(people).max(4).refine(unique)}),
   base.extend({kind: z.enum(["social", "dining"]), name: z.string().trim().min(1).max(70), cents}),
 ]);
 
@@ -61,7 +62,8 @@ export async function POST(request: Request) {
   if (!result.success) return reply({error: "Review the entry fields and try again."}, 400);
   const entry = result.data;
   const delta = entry.kind === "buy" ? entry.count :
-    entry.kind === "tennis" && entry.type === "class" ? -entry.people.length : 0;
+    (entry.kind === "tennis" || entry.kind === "fitness") && entry.type === "class" ? -entry.people.length : 0;
+  const pool = entry.kind === "buy" ? entry.pool : entry.kind === "fitness" ? "fitness" : "tennis";
   const owner = user.userId;
   const payload = JSON.stringify(entry);
   try {
@@ -77,13 +79,13 @@ export async function POST(request: Request) {
           SELECT 1 FROM (
             SELECT SUM(SUM(delta)) OVER (ORDER BY date) AS balance
             FROM (
-              SELECT date, pass_delta AS delta FROM entries WHERE owner = ?2 AND deleted = 0
+              SELECT date, pass_delta AS delta FROM entries WHERE owner = ?2 AND deleted = 0 AND (CASE WHEN json_extract(payload, '$.kind') = 'fitness' OR json_extract(payload, '$.pool') = 'fitness' THEN 'fitness' ELSE 'tennis' END) = ?6
               UNION ALL SELECT ?3, ?4
             ) GROUP BY date
           ) WHERE balance < 0
         )
         ON CONFLICT(id) DO NOTHING
-      `).bind(entry.id, owner, entry.date, delta, payload),
+      `).bind(entry.id, owner, entry.date, delta, payload, pool),
       db.prepare("SELECT payload FROM entries WHERE id = ? AND owner = ?").bind(entry.id, owner)
     ]);
     if (!write.meta.changes && existing.results[0]?.payload !== payload) {
@@ -120,10 +122,10 @@ export async function PATCH(request: Request) {
         WHERE id = ?1 AND owner = ?2 AND deleted != ?3
           AND NOT EXISTS (
             SELECT 1 FROM (
-              SELECT SUM(SUM(pass_delta)) OVER (ORDER BY date) AS balance
+              SELECT SUM(SUM(pass_delta)) OVER (PARTITION BY CASE WHEN json_extract(payload, '$.kind') = 'fitness' OR json_extract(payload, '$.pool') = 'fitness' THEN 'fitness' ELSE 'tennis' END ORDER BY date) AS balance
               FROM entries
               WHERE owner = ?2 AND ((id != ?1 AND deleted = 0) OR (id = ?1 AND ?3 = 0))
-              GROUP BY date
+              GROUP BY CASE WHEN json_extract(payload, '$.kind') = 'fitness' OR json_extract(payload, '$.pool') = 'fitness' THEN 'fitness' ELSE 'tennis' END, date
             ) WHERE balance < 0
           )
       `).bind(id, owner, flag),
